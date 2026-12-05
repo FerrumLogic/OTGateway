@@ -1,0 +1,13 @@
+{
+  "name": "MycilaPID",
+  "version": "5.0.1",
+  "description": "Vendored Mycila::PID controller (MIT). Upstream MycilaUtilities only declares espressif32; vendored here so the ESP8266 build can use it.",
+  "keywords": "pid, controller",
+  "authors": {
+    "name": "Mathieu Carbou",
+    "url": "https://github.com/mathieucarbou"
+  },
+  "license": "MIT",
+  "frameworks": "arduino",
+  "platforms": "*"
+}

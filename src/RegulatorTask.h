@@ -1,6 +1,9 @@
-#include <GyverPID.h>
+#include <MycilaPID.h>
+#include <cmath>
 
-GyverPID pidRegulator(0, 0, 0);
+static Mycila::PID pidRegulator;
+static unsigned long pidLastCompute = 0;
+static bool pidComputeScheduled = false;
 
 
 class RegulatorTask : public LeanTask {
@@ -48,10 +51,15 @@ protected:
       vars.master.heating.maxTemp = settings.heating.maxTemp;
     }
 
-    if (!settings.pid.enabled && fabsf(pidRegulator.integral) > 0.01f) {
-      pidRegulator.integral = 0.0f;
+    // Reset the controller when PID is turned off, so the next enable starts
+    // from a clean state instead of a stale (possibly wound-up) integral.
+    if (!settings.pid.enabled && pidRegulator.isEnabled()) {
+      pidRegulator.pause();
+      pidRegulator.reset();
+      pidLastCompute = 0;
+      pidComputeScheduled = false;
 
-      Log.sinfoln(FPSTR(L_REGULATOR_PID), F("Integral sum has been reset"));
+      Log.sinfoln(FPSTR(L_REGULATOR_PID), F("Disabled and reset"));
     }
 
     this->turbo();
@@ -186,45 +194,71 @@ protected:
     if (settings.pid.enabled) {
       //if (vars.parameters.heatingEnabled) {
       if (settings.heating.enabled && this->indoorSensorsConnected) {
-        pidRegulator.Kp = settings.heating.turbo ? 0.0f : settings.pid.p_factor;
-        pidRegulator.Ki = settings.pid.i_factor;
-        pidRegulator.Kd = settings.pid.d_factor;
+        // Regulation modes. CLAMP is the anti-windup: the integral term is kept
+        // inside the output limits, so it cannot accumulate past them.
+        pidRegulator.setProportionalMode(Mycila::PID::ProportionalMode::ON_ERROR);
+        pidRegulator.setIntegralCorrectionMode(Mycila::PID::IntegralCorrectionMode::CLAMP);
+        pidRegulator.setDerivativeMode(Mycila::PID::DerivativeMode::ON_ERROR);
+        pidRegulator.setReverse(false);
+        pidRegulator.setTimeSampling(false);
 
-        pidRegulator.setLimits(settings.pid.minTemp, settings.pid.maxTemp);
-        pidRegulator.setDt(settings.pid.dt * 1000u);
-        pidRegulator.input = vars.master.heating.indoorTemp;
-        pidRegulator.setpoint = settings.heating.target;
+        // Applying limits also clamps the integral term (CLAMP mode).
+        if (pidRegulator.getOutputMin() != settings.pid.minTemp ||
+            pidRegulator.getOutputMax() != settings.pid.maxTemp) {
+          pidRegulator.setOutputLimits(settings.pid.minTemp, settings.pid.maxTemp);
+        }
 
-        /*if (fabsf(pidRegulator.Ki - settings.pid.i_factor) >= 0.0001f) {
-          pidRegulator.Ki = settings.pid.i_factor;
-          pidRegulator.integral = 0.0f;
-          pidRegulator.getResultNow();
+        // Resume with a neutral initial output: the PID only corrects the
+        // equitherm result, so 0 means "no correction".
+        if (!pidRegulator.isEnabled()) {
+          pidRegulator.resume(settings.equitherm.enabled
+            ? 0.0f
+            : settings.heating.target
+          );
 
-          Log.sinfoln(FPSTR(L_REGULATOR_PID), F("Integral sum has been reset"));
-        }*/
+          prevPidResult = pidRegulator.getOutput();
+          Log.sinfoln(FPSTR(L_REGULATOR_PID), F("Resumed, initial output: %.2f"), prevPidResult);
+        }
 
-        float error = pidRegulator.setpoint - pidRegulator.input;
+        // Gains are per second of the sampling period, as in the upstream
+        // MycilaPID port: Ki and Kd already carry the dt factor.
+        const float dt = settings.pid.dt;
+        float kp = settings.heating.turbo ? 0.0f : settings.pid.p_factor;
+        float ki = settings.pid.i_factor * dt;
+        float kd = settings.pid.d_factor / dt;
+
+        pidRegulator.setSetpoint(settings.heating.target);
+
+        float error = settings.heating.target - vars.master.heating.indoorTemp;
         bool hasDeadband = settings.pid.deadband.enabled 
           && (error > -(settings.pid.deadband.thresholdHigh))
           && (error < settings.pid.deadband.thresholdLow);
 
         if (hasDeadband) {
-          pidRegulator.Kp *= settings.pid.deadband.p_multiplier;
-          pidRegulator.Ki *= settings.pid.deadband.i_multiplier;
-          pidRegulator.Kd *= settings.pid.deadband.d_multiplier;
+          kp *= settings.pid.deadband.p_multiplier;
+          ki *= settings.pid.deadband.i_multiplier;
+          kd *= settings.pid.deadband.d_multiplier;
         }
 
-        float pidResult = pidRegulator.getResultTimer();
-        if (fabsf(prevPidResult - pidResult) > 0.09f) {
-          prevPidResult = pidResult;
-          newTemp += pidResult;
+        pidRegulator.setTunings(kp, ki, kd);
 
-          Log.sinfoln(FPSTR(L_REGULATOR_PID), F("New result: %.2f"), pidResult);
-          Log.straceln(FPSTR(L_REGULATOR_PID), F("Integral: %.2f"), pidRegulator.integral);
+        // Sample at settings.pid.dt, like GyverPID::getResultTimer() did.
+        const unsigned long now = millis();
+        if (!pidComputeScheduled ||
+            now - pidLastCompute >= (unsigned long) settings.pid.dt * 1000UL) {
+          pidLastCompute = now;
+          pidComputeScheduled = true;
 
-        } else {
-          newTemp += prevPidResult;
+          float pidResult = pidRegulator.compute(vars.master.heating.indoorTemp);
+          if (std::isfinite(pidResult) && fabsf(prevPidResult - pidResult) > 0.09f) {
+            prevPidResult = pidResult;
+
+            Log.sinfoln(FPSTR(L_REGULATOR_PID), F("New result: %.2f"), pidResult);
+            Log.straceln(FPSTR(L_REGULATOR_PID), F("Integral: %.2f"), pidRegulator.getITerm());
+          }
         }
+
+        newTemp += prevPidResult;
 
       } else {
         newTemp += prevPidResult;
